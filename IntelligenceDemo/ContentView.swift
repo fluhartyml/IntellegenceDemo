@@ -6,75 +6,108 @@
 //
 
 import SwiftUI
-import SwiftData
+import PhotosUI
+import Vision
 
 struct ContentView: View {
-    @Environment(\.modelContext) private var modelContext
-    @Query private var items: [Item]
+    @State private var pickedItem: PhotosPickerItem?
+    @State private var pickedImage: UIImage?
+    @State private var extractedText: String = ""
+    @State private var isProcessing: Bool = false
 
     var body: some View {
-        NavigationViewWrapper {
-            List {
-                ForEach(items) { item in
-                    NavigationLink {
-                        Text("Item at \(item.timestamp, format: Date.FormatStyle(date: .numeric, time: .standard))")
-                    } label: {
-                        Text(item.timestamp, format: Date.FormatStyle(date: .numeric, time: .standard))
+        NavigationStack {
+            ScrollView {
+                VStack(alignment: .leading, spacing: 20) {
+                    PhotosPicker(
+                        selection: $pickedItem,
+                        matching: .images,
+                        photoLibrary: .shared()
+                    ) {
+                        Label(
+                            pickedImage == nil ? "Pick a photo" : "Pick another photo",
+                            systemImage: "photo.on.rectangle.angled"
+                        )
+                        .frame(maxWidth: .infinity)
+                        .padding()
+                        .background(Color.accentColor.opacity(0.15))
+                        .clipShape(RoundedRectangle(cornerRadius: 12))
+                    }
+
+                    if let image = pickedImage {
+                        Image(uiImage: image)
+                            .resizable()
+                            .scaledToFit()
+                            .clipShape(RoundedRectangle(cornerRadius: 12))
+                    }
+
+                    if isProcessing {
+                        HStack {
+                            ProgressView()
+                            Text("Reading text…")
+                                .foregroundStyle(.secondary)
+                        }
+                        .frame(maxWidth: .infinity)
+                    } else if !extractedText.isEmpty {
+                        VStack(alignment: .leading, spacing: 8) {
+                            Text("Extracted Text")
+                                .font(.headline)
+                            Text(extractedText)
+                                .textSelection(.enabled)
+                        }
+                    } else if pickedImage != nil {
+                        Text("No text found in this photo.")
+                            .foregroundStyle(.secondary)
+                    } else {
+                        Text("Pick a photo of a page, sign, receipt, or note. The app will read the text on it.")
+                            .foregroundStyle(.secondary)
                     }
                 }
-                .onDelete(perform: deleteItems)
+                .padding()
             }
-#if os(macOS)
-            .navigationSplitViewColumnWidth(min: 180, ideal: 200)
-#endif
-            .toolbar {
-#if os(iOS)
-                ToolbarItem(placement: .navigationBarTrailing) {
-                    EditButton()
-                }
-#endif
-                ToolbarItem {
-                    Button(action: addItem) {
-                        Label("Add Item", systemImage: "plus")
-                    }
-                }
+            .navigationTitle("Page Capture")
+            .onChange(of: pickedItem) { _, newItem in
+                Task { await load(item: newItem) }
             }
         }
     }
 
-    private func addItem() {
-        withAnimation {
-            let newItem = Item(timestamp: Date())
-            modelContext.insert(newItem)
-        }
+    private func load(item: PhotosPickerItem?) async {
+        guard let item else { return }
+        extractedText = ""
+        isProcessing = true
+        defer { isProcessing = false }
+
+        guard
+            let data = try? await item.loadTransferable(type: Data.self),
+            let image = UIImage(data: data)
+        else { return }
+
+        pickedImage = image
+        extractedText = await recognizeText(in: image)
     }
 
-    private func deleteItems(offsets: IndexSet) {
-        withAnimation {
-            for index in offsets {
-                modelContext.delete(items[index])
-            }
-        }
-    }
-}
+    private func recognizeText(in image: UIImage) async -> String {
+        guard let cgImage = image.cgImage else { return "" }
 
-fileprivate struct NavigationViewWrapper<Content: View>: View {
-    let content: () -> Content
+        let request = VNRecognizeTextRequest()
+        request.recognitionLevel = .accurate
+        request.usesLanguageCorrection = true
 
-    var body: some View {
-#if os(macOS)
-        NavigationSplitView {
-            content()
-        } detail: {
-            Text("Select an item")
+        let handler = VNImageRequestHandler(cgImage: cgImage, options: [:])
+
+        do {
+            try handler.perform([request])
+            let observations = request.results ?? []
+            return observations
+                .compactMap { $0.topCandidates(1).first?.string }
+                .joined(separator: "\n")
+        } catch {
+            return "Recognition failed: \(error.localizedDescription)"
         }
-#else
-        content()
-#endif
     }
 }
 
 #Preview {
     ContentView()
-        .modelContainer(for: Item.self, inMemory: true)
 }
